@@ -1,0 +1,127 @@
+name: Windows x64 package
+
+on:
+  push:
+    branches: [build/windows-x64-v1.0.1]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      SOURCE_SHA: 00eaeebe8ac0d275e46f875bdb5347e5f326faa1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: computer-use/go.mod
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Build with the upstream Windows script
+        shell: pwsh
+        run: |
+          $actualSource = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualSource -ne $env:SOURCE_SHA) {
+              throw "Unexpected source commit $actualSource"
+          }
+          New-Item -ItemType Directory -Path artifacts/evidence | Out-Null
+          $actualSource | Set-Content artifacts/evidence/source-sha.txt
+          ./computer-use/native/windows/build.ps1 -Architecture amd64 -OutputDirectory "$PWD/artifacts/windows"
+      - name: Validate package contents and PE architecture
+        shell: pwsh
+        run: |
+          $package = 'artifacts/hcu-windows-x64.zip'
+          Compress-Archive -Path artifacts/windows/* -DestinationPath $package
+          Expand-Archive -LiteralPath $package -DestinationPath artifacts/extracted
+
+          function Get-PackageManifest([string]$path) {
+              $root = (Resolve-Path -LiteralPath $path).Path
+              Get-ChildItem -LiteralPath $root -File -Recurse -Force | ForEach-Object {
+                  $name = [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
+                  $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                  "$hash  $name"
+              } | Sort-Object
+          }
+          $manifest = Get-PackageManifest artifacts/extracted
+          if (Compare-Object (Get-PackageManifest artifacts/windows) $manifest) {
+              throw 'Extracted files differ from the upstream build output'
+          }
+          $manifest | Tee-Object -FilePath artifacts/evidence/files.sha256
+          $required = @(
+              'LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/Apache-2.0.txt',
+              'licenses/golang.org/x/text/LICENSE', 'licenses/golang.org/x/text/PATENTS'
+          )
+          foreach ($path in $required) {
+              if (-not (Test-Path -LiteralPath "artifacts/extracted/$path" -PathType Leaf)) {
+                  throw "Missing $path"
+              }
+          }
+          if (-not (Get-ChildItem -LiteralPath artifacts/extracted/licenses/windows-provider -File -Recurse)) {
+              throw 'Missing Windows provider license notices'
+          }
+
+          foreach ($name in @('computer-use.exe', 'computer-use-windows-provider.exe')) {
+              $path = (Resolve-Path -LiteralPath "artifacts/extracted/$name").Path
+              $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($path))
+              try {
+                  if ($reader.ReadUInt16() -ne 0x5a4d) { throw "$name lacks an MZ header" }
+                  $reader.BaseStream.Position = 0x3c
+                  $reader.BaseStream.Position = $reader.ReadInt32()
+                  if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                      throw "$name lacks an AMD64 PE header"
+                  }
+                  $reader.BaseStream.Position += 18
+                  if ($reader.ReadUInt16() -ne 0x20b) { throw "$name lacks a PE32+ header" }
+              } finally {
+                  $reader.Dispose()
+              }
+              "$name AMD64 (0x8664) PE32+" | Tee-Object -FilePath artifacts/evidence/pe.txt -Append
+          }
+
+          $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  hcu-windows-x64.zip" | Tee-Object -FilePath artifacts/evidence/package.sha256
+          'Package SHA-256: ' + $hash >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload verified ZIP
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: artifacts/hcu-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+      - name: Doctor and upstream MCP and SDK smoke tests
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $binary = (Resolve-Path artifacts/extracted/computer-use.exe).Path
+          $results = [ordered]@{
+              session_id = [Diagnostics.Process]::GetCurrentProcess().SessionId
+              user_interactive = [Environment]::UserInteractive
+              live_desktop_tested = $false
+          }
+          & $binary doctor 2>&1 | Tee-Object -FilePath artifacts/evidence/doctor.log
+          $results['doctor_exit_code'] = $LASTEXITCODE
+          python scripts/smoke-mcp.py $binary 2>&1 | Tee-Object -FilePath artifacts/evidence/smoke-mcp.log
+          $results['smoke_mcp_exit_code'] = $LASTEXITCODE
+          python scripts/smoke-sdk.py $binary 2>&1 | Tee-Object -FilePath artifacts/evidence/smoke-sdk.log
+          $results['smoke_sdk_exit_code'] = $LASTEXITCODE
+          $results | ConvertTo-Json | Tee-Object -FilePath artifacts/evidence/smoke-results.json
+          if ($results['doctor_exit_code'] -or $results['smoke_mcp_exit_code'] -or $results['smoke_sdk_exit_code']) {
+              throw 'Windows package smoke verification reported an error'
+          }
+      - name: Upload verification evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-x64-verification
+          path: artifacts/evidence/
+          if-no-files-found: error
